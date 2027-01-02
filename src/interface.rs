@@ -8,6 +8,8 @@ use crate::settings::{InterfaceView, KeyScheme, ResultFilter};
 use crate::settings::{ResultSort, Settings};
 use chrono::{Duration, TimeZone, Utc};
 use crossterm::event::KeyCode::Char;
+#[cfg(all(unix, not(target_os = "macos")))]
+use crossterm::event::poll;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, read};
 use crossterm::style::{Color, Print, SetBackgroundColor, SetForegroundColor};
 use crossterm::terminal::{self, LeaveAlternateScreen};
@@ -16,6 +18,8 @@ use crossterm::{cursor, execute, queue};
 use humantime::format_duration;
 use std::io::{Write, stdout};
 use std::string::String;
+#[cfg(all(unix, not(target_os = "macos")))]
+use std::{fs::File, os::fd::AsRawFd, time::Duration as StdDuration};
 
 pub struct Interface<'a> {
     history: &'a History,
@@ -53,43 +57,48 @@ pub enum MenuMode {
 }
 
 impl MenuMode {
-    fn text(&self, interface: &Interface) -> String {
-        let mut menu_text = String::from("McFly");
-        match *self {
-            MenuMode::Normal => match interface.settings.key_scheme {
-                KeyScheme::Emacs => menu_text.push_str(" | ESC - Exit | "),
-                KeyScheme::Vim => {
-                    if interface.in_vim_insert_mode {
-                        menu_text.push_str(" (Ins) | ESC - Cmd | ");
-                    } else {
-                        menu_text.push_str(" (Cmd) | ESC - Exit | ");
-                    }
-                }
-            },
-            MenuMode::ConfirmDelete => {
-                return String::from("Delete selected command from the history? (Y/N)");
-            }
+    fn text(&self, interface: &Interface, width: usize) -> String {
+        if *self == MenuMode::ConfirmDelete {
+            return String::from("Delete selected command from the history? (Y/N)");
         }
 
-        if interface.settings.disable_run_command {
-            menu_text.push_str("⏎, TAB - Edit | ");
+        let (title, esc) = match interface.settings.key_scheme {
+            KeyScheme::Emacs => ("McFly", "Exit"),
+            KeyScheme::Vim if interface.in_vim_insert_mode => ("McFly (Ins)", "Cmd"),
+            KeyScheme::Vim => ("McFly (Cmd)", "Exit"),
+        };
+        let (action, short_action) = match (
+            interface.settings.tab_cycles,
+            interface.settings.disable_run_command,
+        ) {
+            (true, true) => ("⏎ - Edit | TAB - Next", "⏎ Edit | TAB Next"),
+            (true, false) => ("⏎ - Run | TAB - Next", "⏎ Run | TAB Next"),
+            (false, true) => ("⏎, TAB - Edit", "⏎, TAB Edit"),
+            (false, false) => ("⏎ - Run | TAB - Edit", "⏎ Run | TAB Edit"),
+        };
+        let sort = match interface.result_sort {
+            ResultSort::Rank => "Rank",
+            ResultSort::LastRun => "Time",
+        };
+        let (filter, short_filter) = match interface.result_filter {
+            ResultFilter::Global => ("All Directories", "All Dirs"),
+            ResultFilter::CurrentDirectory => ("This Directory", "This Dir"),
+        };
+
+        let full = format!(
+            "{title} | ESC - {esc} | {action} | F1 - {sort} Sort | F2 - Delete | F3 - {filter}"
+        );
+        if full.chars().count() <= width {
+            full
         } else {
-            menu_text.push_str("⏎ - Run | TAB - Edit | ");
+            let mut compact = format!(
+                "{title} | ESC {esc} | {short_action} | F1 {sort} | F2 Delete | F3 {short_filter}"
+            );
+            if let Some((end, _)) = compact.char_indices().nth(width) {
+                compact.truncate(end);
+            }
+            compact
         }
-
-        match interface.result_sort {
-            ResultSort::Rank => menu_text.push_str("F1 - Rank Sort | "),
-            ResultSort::LastRun => menu_text.push_str("F1 - Time Sort | "),
-        }
-
-        menu_text.push_str("F2 - Delete | ");
-
-        match interface.result_filter {
-            ResultFilter::Global => menu_text.push_str("F3 - All Directories"),
-            ResultFilter::CurrentDirectory => menu_text.push_str("F3 - This Directory"),
-        }
-
-        menu_text
     }
 
     fn bg(&self, normal: Color) -> Color {
@@ -163,7 +172,7 @@ impl<'a> Interface<'a> {
 
     fn menubar<W: Write>(&self, screen: &mut W) {
         if !self.settings.disable_menu {
-            let (width, _height): (u16, u16) = terminal::size().unwrap();
+            let width = usize::from(terminal::size().unwrap().0.saturating_sub(1));
 
             queue!(
                 screen,
@@ -175,8 +184,7 @@ impl<'a> Interface<'a> {
                 cursor::MoveTo(1, self.info_line_index()),
                 Print(format!(
                     "{text:width$}",
-                    text = self.menu_mode.text(self),
-                    width = width as usize - 1
+                    text = self.menu_mode.text(self, width)
                 )),
                 SetBackgroundColor(Color::Reset)
             )
@@ -401,6 +409,17 @@ impl<'a> Interface<'a> {
         self.menu_mode = MenuMode::Normal;
     }
 
+    fn request_delete(&mut self) {
+        if self.matches.is_empty() {
+            return;
+        }
+        if self.settings.delete_without_confirm {
+            self.delete_selection();
+        } else {
+            self.menu_mode = MenuMode::ConfirmDelete;
+        }
+    }
+
     fn delete_selection(&mut self) {
         if !self.matches.is_empty() {
             {
@@ -441,6 +460,19 @@ impl<'a> Interface<'a> {
     }
 
     fn select(&mut self) {
+        // Watch the same descriptor crossterm reads from: stdin if it is a terminal,
+        // otherwise /dev/tty (crossterm cannot read input if neither is a terminal).
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let dev_tty = if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
+            None
+        } else {
+            File::open("/dev/tty").ok()
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let tty_fd = dev_tty
+            .as_ref()
+            .map_or(libc::STDIN_FILENO, |tty| tty.as_raw_fd());
+
         let mut screen = stdout();
         terminal::enable_raw_mode().unwrap();
         queue!(screen, EnterAlternateScreen, Clear(ClearType::All)).unwrap();
@@ -453,24 +485,41 @@ impl<'a> Interface<'a> {
         screen.flush().unwrap();
 
         loop {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                // Crossterm can spin indefinitely on EOF after a tty hangup.
+                // A bounded poll lets us inspect the tty before calling read().
+                // Not on macOS: its poll(2) does not work on terminal devices
+                // (crossterm's own poll layer uses select() there for this reason).
+                let ready = poll(StdDuration::from_millis(250));
+                let mut fd = libc::pollfd {
+                    fd: tty_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let result = unsafe { libc::poll(&mut fd, 1, 0) };
+                if result > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+                {
+                    std::process::exit(128 + libc::SIGHUP);
+                }
+                if result < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() != std::io::ErrorKind::Interrupted {
+                        panic!("McFly error: failed to poll terminal: {error}");
+                    }
+                }
+                if !ready.unwrap_or_else(|e| panic!("McFly error: failed to poll input: {e}")) {
+                    continue;
+                }
+            }
+
             let event =
                 read().unwrap_or_else(|e| panic!("McFly error: failed to read input {:?}", e));
             self.debug_cursor(&mut screen);
 
             match self.menu_mode {
                 MenuMode::Normal => {
-                    let early_out = match self.settings.key_scheme {
-                        KeyScheme::Emacs => self.select_with_emacs_key_scheme(event),
-                        KeyScheme::Vim => {
-                            if let Event::Key(key_event) = event {
-                                self.select_with_vim_key_scheme(key_event)
-                            } else {
-                                false
-                            }
-                        }
-                    };
-
-                    if early_out {
+                    if self.handle_event(event) {
                         break;
                     }
                 }
@@ -520,24 +569,52 @@ impl<'a> Interface<'a> {
         terminal::disable_raw_mode().unwrap();
     }
 
-    fn select_with_emacs_key_scheme(&mut self, event: Event) -> bool {
-        match event {
-            Event::Key(event) => self.handle_emacs_keyevent(event),
-            Event::Paste(s) => {
+    fn handle_event(&mut self, event: Event) -> bool {
+        let key = match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => key,
+            Event::Paste(s) if matches!(self.settings.key_scheme, KeyScheme::Emacs) => {
                 for i in s.chars() {
                     self.input.insert(i);
                 }
                 self.refresh_matches(true);
+                return false;
+            }
+            _ => return false,
+        };
+
+        match key.code {
+            KeyCode::Tab | KeyCode::BackTab if self.settings.tab_cycles => {
+                let backwards =
+                    key.code == KeyCode::BackTab || key.modifiers.contains(KeyModifiers::SHIFT);
+                self.cycle_selection(backwards);
                 false
             }
-            _ => false,
+            KeyCode::Tab => {
+                self.run = false;
+                self.accept_selection();
+                true
+            }
+            _ => match self.settings.key_scheme {
+                KeyScheme::Emacs => self.handle_emacs_keyevent(key),
+                KeyScheme::Vim => self.select_with_vim_key_scheme(key),
+            },
         }
     }
 
-    fn handle_emacs_keyevent(&mut self, event: KeyEvent) -> bool {
-        if event.kind != KeyEventKind::Press {
-            return false;
+    // Follow result order regardless of which end of the screen holds the prompt.
+    fn cycle_selection(&mut self, backwards: bool) {
+        let count = self.matches.len();
+        if count == 0 {
+            return;
         }
+        self.selection = if backwards {
+            self.selection.checked_sub(1).unwrap_or(count - 1)
+        } else {
+            (self.selection + 1) % count
+        };
+    }
+
+    fn handle_emacs_keyevent(&mut self, event: KeyEvent) -> bool {
         match event {
             KeyEvent {
                 code: KeyCode::Enter | Char('\r' | '\n'),
@@ -549,14 +626,6 @@ impl<'a> Interface<'a> {
                 ..
             } => {
                 self.run = !self.settings.disable_run_command;
-                self.accept_selection();
-                return true;
-            }
-
-            KeyEvent {
-                code: KeyCode::Tab, ..
-            } => {
-                self.run = false;
                 self.accept_selection();
                 return true;
             }
@@ -693,15 +762,7 @@ impl<'a> Interface<'a> {
             KeyEvent {
                 code: KeyCode::F(2),
                 ..
-            } => {
-                if !self.matches.is_empty() {
-                    if self.settings.delete_without_confirm {
-                        self.delete_selection();
-                    } else {
-                        self.menu_mode = MenuMode::ConfirmDelete;
-                    }
-                }
-            }
+            } => self.request_delete(),
 
             KeyEvent {
                 code: KeyCode::F(3),
@@ -717,19 +778,8 @@ impl<'a> Interface<'a> {
     }
 
     fn select_with_vim_key_scheme(&mut self, event: KeyEvent) -> bool {
-        if event.kind != KeyEventKind::Press {
-            return false;
-        }
         if self.in_vim_insert_mode {
             match event {
-                KeyEvent {
-                    code: KeyCode::Tab, ..
-                } => {
-                    self.run = false;
-                    self.accept_selection();
-                    return true;
-                }
-
                 KeyEvent {
                     code: KeyCode::Enter,
                     ..
@@ -821,15 +871,7 @@ impl<'a> Interface<'a> {
                 KeyEvent {
                     code: KeyCode::F(2),
                     ..
-                } => {
-                    if !self.matches.is_empty() {
-                        if self.settings.delete_without_confirm {
-                            self.delete_selection();
-                        } else {
-                            self.menu_mode = MenuMode::ConfirmDelete;
-                        }
-                    }
-                }
+                } => self.request_delete(),
                 KeyEvent {
                     code: KeyCode::F(3),
                     ..
@@ -841,14 +883,6 @@ impl<'a> Interface<'a> {
             }
         } else {
             match event {
-                KeyEvent {
-                    code: KeyCode::Tab, ..
-                } => {
-                    self.run = false;
-                    self.accept_selection();
-                    return true;
-                }
-
                 KeyEvent {
                     code: KeyCode::Enter,
                     ..
@@ -957,15 +991,7 @@ impl<'a> Interface<'a> {
                 KeyEvent {
                     code: KeyCode::F(2),
                     ..
-                } => {
-                    if !self.matches.is_empty() {
-                        if self.settings.delete_without_confirm {
-                            self.delete_selection();
-                        } else {
-                            self.menu_mode = MenuMode::ConfirmDelete;
-                        }
-                    }
-                }
+                } => self.request_delete(),
                 KeyEvent {
                     code: KeyCode::F(3),
                     ..
@@ -1098,3 +1124,131 @@ impl<'a> Interface<'a> {
 // Ctrl('q') | Ctrl('v') => quoted insert
 // Ctrl('y') => yank
 // Ctrl('_') => undo
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn history() -> History {
+        History {
+            connection: rusqlite::Connection::open_in_memory().unwrap(),
+            network: Default::default(),
+        }
+    }
+
+    fn press(code: KeyCode) -> Event {
+        Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn tab_cycles_without_replacing_the_query() {
+        let history = history();
+        for (key_scheme, insert) in [
+            (KeyScheme::Emacs, false),
+            (KeyScheme::Vim, true),
+            (KeyScheme::Vim, false),
+        ] {
+            let settings = Settings {
+                key_scheme,
+                tab_cycles: true,
+                disable_run_command: true,
+                command: "git".into(),
+                ..Settings::default()
+            };
+            let mut ui = Interface::new(&settings, &history);
+            ui.in_vim_insert_mode = insert;
+            ui.matches = ["git log", "git diff", "git status"]
+                .map(|cmd| Command {
+                    cmd: cmd.into(),
+                    ..Command::default()
+                })
+                .into();
+
+            for (code, expected) in [(KeyCode::BackTab, 2), (KeyCode::Tab, 0), (KeyCode::Tab, 1)] {
+                assert!(!ui.handle_event(press(code)));
+                assert_eq!(ui.selection, expected);
+                assert_eq!(ui.input.command, "git");
+            }
+            // Some terminals report Shift+Tab as a modified Tab.
+            let mut shifted = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
+            assert!(!ui.handle_event(Event::Key(shifted)));
+            assert_eq!(ui.selection, 0);
+            shifted.kind = KeyEventKind::Release;
+            assert!(!ui.handle_event(Event::Key(shifted)));
+            assert_eq!(ui.selection, 0);
+            assert!(!ui.handle_event(press(KeyCode::Tab)));
+
+            let menu = MenuMode::Normal.text(&ui, 79);
+            assert!(menu.contains("TAB Next"));
+            assert!(menu.ends_with("F3 All Dirs"));
+            assert!(!ui.handle_event(press(KeyCode::F(2))));
+            assert!(ui.menu_mode == MenuMode::ConfirmDelete);
+            ui.confirm(false);
+            assert!(ui.handle_event(press(KeyCode::Enter)));
+            assert_eq!(ui.input.command, "git diff");
+            assert!(!ui.run);
+        }
+    }
+
+    #[test]
+    fn tab_cycling_keeps_empty_and_single_result_searches_open() {
+        let history = history();
+        let settings = Settings {
+            tab_cycles: true,
+            ..Settings::default()
+        };
+        let mut ui = Interface::new(&settings, &history);
+        assert!(!ui.handle_event(press(KeyCode::F(2))));
+        assert!(ui.menu_mode == MenuMode::Normal);
+        for count in 0..=1 {
+            ui.matches.resize(count, Command::default());
+            for code in [KeyCode::Tab, KeyCode::BackTab] {
+                assert!(!ui.handle_event(press(code)));
+                assert_eq!(ui.selection, 0);
+            }
+        }
+        assert!(ui.handle_event(press(KeyCode::Enter)));
+        assert!(ui.run);
+    }
+
+    #[test]
+    fn tab_still_edits_by_default() {
+        let history = history();
+        let settings = Settings::default();
+        let mut ui = Interface::new(&settings, &history);
+        ui.matches.push(Command {
+            cmd: "git diff".into(),
+            ..Command::default()
+        });
+        assert!(!ui.handle_event(press(KeyCode::BackTab)));
+        assert!(ui.handle_event(press(KeyCode::Tab)));
+        assert_eq!(ui.input.command, "git diff");
+        assert!(!ui.run);
+    }
+
+    #[test]
+    fn menu_fits_an_80_column_terminal() {
+        let history = history();
+        for key_scheme in [KeyScheme::Emacs, KeyScheme::Vim] {
+            let settings = Settings {
+                key_scheme,
+                ..Settings::default()
+            };
+            let mut ui = Interface::new(&settings, &history);
+            for insert in [true, false] {
+                ui.in_vim_insert_mode = insert;
+                for (filter, label) in [
+                    (ResultFilter::Global, "F3 All Dirs"),
+                    (ResultFilter::CurrentDirectory, "F3 This Dir"),
+                ] {
+                    ui.result_filter = filter;
+                    let bar = MenuMode::Normal.text(&ui, 79);
+                    assert!(bar.chars().count() <= 79, "{bar}");
+                    assert!(bar.ends_with(label), "{bar}");
+                    assert!(MenuMode::Normal.text(&ui, 120).contains("F1 - Rank Sort"));
+                    assert_eq!(MenuMode::Normal.text(&ui, 40).chars().count(), 40);
+                }
+            }
+        }
+    }
+}

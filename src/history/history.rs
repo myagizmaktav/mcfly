@@ -272,22 +272,8 @@ impl History {
         fuzzy: i16,
         result_sort: &ResultSort,
     ) -> Vec<Command> {
-        let (wildcard, match_function, cmd) = if Self::is_case_sensitive(cmd) {
-            // escape '*' with '[*]' and replace '%' with '*' for glob matching
-            ("*", "GLOB", cmd.replace("*", "[*]").replace("%", "*"))
-        } else {
-            ("%", "LIKE", cmd.to_string())
-        };
-
-        let mut like_query = wildcard.to_string();
-
-        if fuzzy > 0 {
-            like_query.push_str(&cmd.split("").collect::<Vec<&str>>().join(wildcard));
-        } else {
-            like_query.push_str(&cmd);
-        }
-
-        like_query += wildcard;
+        let case_sensitive = Self::is_case_sensitive(cmd);
+        let (match_function, like_query) = Self::build_match_query(cmd, fuzzy, case_sensitive);
 
         let order_by_column: &str = match &result_sort {
             ResultSort::LastRun => "last_run",
@@ -295,7 +281,7 @@ impl History {
         };
 
         let query: &str = &format!(
-            "{} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
             "SELECT id, cmd, cmd_tpl, session_id, when_run, exit_code, selected, dir, rank,
                 age_factor, length_factor, exit_factor, recent_failure_factor,
                 selected_dir_factor, dir_factor, overlap_factor, immediate_overlap_factor,
@@ -303,8 +289,9 @@ impl History {
             FROM contextual_commands
             WHERE cmd",
             match_function,
-            "(:like)
-            ORDER BY",
+            "(:like)",
+            if case_sensitive { "" } else { "ESCAPE '\\'" },
+            "ORDER BY",
             order_by_column,
             "DESC LIMIT :limit"
         )[..];
@@ -321,7 +308,7 @@ impl History {
                         .get(1)
                         .unwrap_or_else(|err| panic!("McFly error: cmd to be readable ({err})"));
 
-                    let bounds = Self::calc_match_indices(&text, &cmd, fuzzy);
+                    let bounds = Self::calc_match_indices(&text, cmd, fuzzy);
 
                     Ok(Command {
                         id: row.get(0).unwrap_or_else(|err| {
@@ -448,6 +435,39 @@ impl History {
         }
 
         names
+    }
+
+    /// Build the SQL match function and pattern for a search string. Characters that are
+    /// pattern metacharacters in SQLite are escaped so they match literally, except `%`,
+    /// which stays a wildcard in both modes.
+    fn build_match_query(cmd: &str, fuzzy: i16, case_sensitive: bool) -> (&'static str, String) {
+        let (wildcard, match_function) = if case_sensitive {
+            ("*", "GLOB")
+        } else {
+            ("%", "LIKE")
+        };
+
+        let escape = |c: char| -> String {
+            match (case_sensitive, c) {
+                (true, '%') => "*".to_string(),
+                (true, '*' | '?' | '[') => format!("[{c}]"),
+                (false, '_' | '\\') => format!("\\{c}"),
+                _ => c.to_string(),
+            }
+        };
+
+        let mut query = wildcard.to_string();
+        for c in cmd.chars() {
+            query.push_str(&escape(c));
+            if fuzzy > 0 {
+                query.push_str(wildcard);
+            }
+        }
+        if fuzzy <= 0 {
+            query.push_str(wildcard);
+        }
+
+        (match_function, query)
     }
 
     /// Enable case sensitivity when input string contains uppercase
@@ -618,7 +638,7 @@ impl History {
                   COUNT(*) / :max_occurrences AS occurrences_factor
 
                   FROM commands c
-                  WHERE id > :min_id AND when_run > :start_time AND when_run < :end_time AND (:dir_filter_off OR dir LIKE :directory)
+                  WHERE id > :min_id AND when_run > :start_time AND when_run < :end_time AND (:dir_filter_off OR dir = :directory COLLATE NOCASE)
                   GROUP BY cmd
                   ORDER BY id DESC;",
             named_params! {
@@ -764,19 +784,21 @@ impl History {
         let normalized_new_path = path_update_helpers::normalize_path(new_path);
 
         if normalized_old_path.len() > 1 && normalized_new_path.len() > 1 {
-            let like_query = normalized_old_path.to_string() + "/%";
+            // Compare prefixes exactly rather than with LIKE, which treats `_` and `%` in the
+            // path as wildcards and ignores ASCII case, so it can match unrelated directories.
+            let subdir_prefix = normalized_old_path.to_string() + "/";
 
             let mut dir_update_statement = self.connection.prepare(
-                "UPDATE commands SET dir = :new_dir || SUBSTR(dir, :length) WHERE dir = :exact OR dir LIKE (:like)"
+                "UPDATE commands SET dir = :new_dir || SUBSTR(dir, :length) WHERE dir = :exact OR SUBSTR(dir, 1, LENGTH(:subdir_prefix)) = :subdir_prefix"
             ).unwrap();
 
             let mut old_dir_update_statement = self.connection.prepare(
-                "UPDATE commands SET old_dir = :new_dir || SUBSTR(old_dir, :length) WHERE old_dir = :exact OR old_dir LIKE (:like)"
+                "UPDATE commands SET old_dir = :new_dir || SUBSTR(old_dir, :length) WHERE old_dir = :exact OR SUBSTR(old_dir, 1, LENGTH(:subdir_prefix)) = :subdir_prefix"
             ).unwrap();
 
             let affected = dir_update_statement
                 .execute(named_params! {
-                       ":like": &like_query,
+                       ":subdir_prefix": &subdir_prefix,
                        ":exact": &normalized_old_path,
                        ":new_dir": &normalized_new_path,
                        ":length": &(normalized_old_path.chars().count() as u32 + 1),
@@ -785,7 +807,7 @@ impl History {
 
             old_dir_update_statement
                 .execute(named_params! {
-                    ":like": &like_query,
+                    ":subdir_prefix": &subdir_prefix,
                     ":exact": &normalized_old_path,
                     ":new_dir": &normalized_new_path,
                     ":length": &(normalized_old_path.chars().count() as u32 + 1),
@@ -946,8 +968,95 @@ impl History {
 
 #[cfg(test)]
 mod tests {
-    use super::is_ignored_command;
+    use super::{History, db_extensions, is_ignored_command};
+    use crate::network::Network;
+    use crate::settings::{ResultFilter, ResultSort};
     use regex::Regex;
+    use rusqlite::Connection;
+
+    fn matches(text: &str, search: &str, fuzzy: i16) -> bool {
+        let case_sensitive = History::is_case_sensitive(search);
+        let (function, pattern) = History::build_match_query(search, fuzzy, case_sensitive);
+        let escape = if case_sensitive { "" } else { "ESCAPE '\\'" };
+        Connection::open_in_memory()
+            .unwrap()
+            .query_row(
+                &format!("SELECT ?1 {function} ?2 {escape}"),
+                [text, &pattern],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn underscore_matches_literally_in_case_insensitive_search() {
+        for fuzzy in [0, 1] {
+            assert!(matches("ls _build", "_", fuzzy));
+            assert!(!matches("│   │", "_", fuzzy));
+            assert!(!matches("abc", "a_c", fuzzy));
+            assert!(matches("a_c", "a_c", fuzzy));
+        }
+    }
+
+    #[test]
+    fn backslash_matches_literally_in_case_insensitive_search() {
+        assert!(matches(r"echo a\b", r"a\b", 0));
+        assert!(!matches("echo ab", r"a\b", 0));
+    }
+
+    #[test]
+    fn glob_metacharacters_match_literally_in_case_sensitive_search() {
+        for fuzzy in [0, 1] {
+            assert!(matches("Foo a?b", "Foo a?b", fuzzy));
+            assert!(!matches("Foo axb", "Foo a?b", fuzzy));
+            assert!(matches("Foo [x]", "Foo [x]", fuzzy));
+            assert!(matches("Foo a*b", "Foo a*b", fuzzy));
+        }
+    }
+
+    #[test]
+    fn current_directory_filter_matches_the_path_literally() {
+        let connection = Connection::open_in_memory().unwrap();
+        db_extensions::add_db_functions(&connection);
+        connection
+            .execute_batch(
+                "CREATE TABLE commands(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, cmd TEXT NOT NULL, cmd_tpl TEXT,
+                    session_id TEXT NOT NULL, when_run INTEGER NOT NULL,
+                    exit_code INTEGER NOT NULL, selected INTEGER NOT NULL,
+                    dir TEXT, old_dir TEXT
+                );
+                CREATE TABLE selected_commands(
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, cmd TEXT NOT NULL,
+                    session_id TEXT NOT NULL, dir TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        let history = History {
+            connection,
+            network: Network::default(),
+        };
+        for (when, dir) in ["/w/a_b%", "/w/axb%", "/w/a_bcd", "/w/a_b%/sub", "/w/A_B%"]
+            .into_iter()
+            .enumerate()
+        {
+            let when = Some(when as i64 + 1);
+            history.add(&format!("echo {dir}"), "test", dir, &when, Some(0), &None);
+        }
+
+        let filter = ResultFilter::CurrentDirectory;
+        history.build_cache_table("/w/a_b%", &filter, &None, None, None, None, None);
+        let mut found: Vec<String> = history
+            .find_matches("", 10, 0, &ResultSort::LastRun)
+            .into_iter()
+            .map(|command| command.cmd)
+            .collect();
+        found.sort();
+
+        // Case is ignored so that the filter still works when a directory on a
+        // case-insensitive filesystem is entered with different capitalization.
+        assert_eq!(found, ["echo /w/A_B%", "echo /w/a_b%"]);
+    }
 
     #[test]
     fn it_ignores_builtin_and_special_commands() {
