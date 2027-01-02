@@ -62,18 +62,14 @@ function mcfly_initialize {
       command tail -n100 "${MCFLY_HISTFILE}" >| "${MCFLY_HISTORY}"
     fi
 
-    # Bash writes a timestamp line before each history entry when HISTTIMEFORMAT is set.
-    # Export it to mcfly so the entries it appends to $HISTFILE follow the same format.
-    if [[ ${HISTTIMEFORMAT+set} ]]; then
-      local -x HISTTIMEFORMAT="${HISTTIMEFORMAT}"
-    fi
-
     history -a "${MCFLY_HISTORY}" # Append history to $MCFLY_HISTORY.
     # Run mcfly with the saved code. It will:
     # * append commands to $HISTFILE, (~/.bash_history by default)
     #   for backwards compatibility and to load in new terminal sessions;
     # * find the text of the last command in $MCFLY_HISTORY and save it to the database.
-    "$MCFLY_PATH" add --exit "${exit_code}" --append-to-histfile "${MCFLY_HISTFILE}"
+    # Bash writes a timestamp line before each history entry when HISTTIMEFORMAT is set.
+    # MCFLY_BASH_TIMESTAMPS tells mcfly to do the same for the entries it appends.
+    MCFLY_BASH_TIMESTAMPS="${HISTTIMEFORMAT+1}" "$MCFLY_PATH" add --exit "${exit_code}" --append-to-histfile "${MCFLY_HISTFILE}"
     # Clear the in-memory history and reload it from $MCFLY_HISTORY
     # (to remove instances of '#mcfly: ' from the local session history).
     history -cr "${MCFLY_HISTORY}"

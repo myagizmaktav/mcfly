@@ -260,6 +260,7 @@ pub fn delete_lines(path: &Path, history_format: HistoryFormat, command: &str) {
 ///
 /// Bash writes a `#<seconds since epoch>` comment line before each command when
 /// `HISTTIMEFORMAT` is set, so we do the same to keep the file consistent.
+/// `mcfly.bash` reports that through `MCFLY_BASH_TIMESTAMPS`.
 fn histfile_entry(command: &HistoryCommand, bash_timestamps: bool) -> String {
     match command.format {
         HistoryFormat::Bash if bash_timestamps => format!("#{}\n{}", command.when, command),
@@ -277,7 +278,10 @@ pub fn append_history_entry(command: &HistoryCommand, path: &Path, debug: bool) 
             )
         });
 
-    let entry = histfile_entry(command, env::var_os("HISTTIMEFORMAT").is_some());
+    let entry = histfile_entry(
+        command,
+        env::var_os("MCFLY_BASH_TIMESTAMPS").is_some_and(|value| value == "1"),
+    );
 
     if debug {
         println!("McFly: Appended to file '{:?}': {}", path, entry);
